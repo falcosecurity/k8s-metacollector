@@ -16,115 +16,64 @@
 package e2e_test
 
 import (
-	"context"
 	"fmt"
-	"io"
-	"net/http"
-	"os/exec"
-	"strings"
+	"testing"
 	"time"
 
-	. "github.com/onsi/ginkgo/v2"
-	. "github.com/onsi/gomega"
-	"github.com/onsi/gomega/gbytes"
-	"github.com/onsi/gomega/gexec"
+	"github.com/stretchr/testify/assert"
 )
 
-var _ = Describe("Lifecycle of metacollector", func() {
-	var (
+func testLifecycle(t *testing.T) {
+	const (
 		brokerAddr  = ":45001"
 		metricsAddr = ":8085"
 		probeAddr   = ":8090"
-		session     *gexec.Session
-		err         error
+		readyURL    = "http://localhost" + probeAddr + "/readyz"
 	)
 
-	JustBeforeEach(func(ctx context.Context) {
-		cmd := exec.Command(k8sMetaCollectorBin, "run", "--metrics-bind-address",
-			metricsAddr, "--health-probe-bind-address", probeAddr, "--broker-bind-address", brokerAddr)
-		session, err = gexec.Start(cmd, GinkgoWriter, GinkgoWriter)
-		Expect(err).NotTo(HaveOccurred())
-		Eventually(ctx, session.Err).Should(gbytes.Say("starting grpc server"))
-	}, NodeTimeout(time.Second*30))
+	start := func(t *testing.T) (log *logBuffer, stop func()) {
+		t.Helper()
+		log, stop = startCollector(t, t.Output(), "--metrics-bind-address", metricsAddr,
+			"--health-probe-bind-address", probeAddr, "--broker-bind-address", brokerAddr)
+		waitLog(withTimeout(t, 30*time.Second), t, log, "starting grpc server")
+		return log, stop
+	}
 
-	JustAfterEach(func(ctx SpecContext) {
-		session.Terminate()
-		Eventually(ctx, session).Should(gexec.Exit(0))
-	}, NodeTimeout(time.Second*31))
-
-	Describe("Run metacollector, and then stop it", func() {
-		It("Should be ready, and then exit in after each", func(ctx SpecContext) {
-			Eventually(func() int {
-				resp, err := http.Get("http://localhost:8090/readyz")
-				if err != nil {
-					return 0
-				}
-
-				return resp.StatusCode
-			}).WithContext(ctx).MustPassRepeatedly(3).Should(Equal(200))
-		}, SpecTimeout(time.Second*5))
+	t.Run("collector gets ready and exits", func(t *testing.T) {
+		_, stop := start(t)
+		waitReady(withTimeout(t, 5*time.Second), t, readyURL)
+		stop()
 	})
 
-	Describe("Subscribe and unsubscribe same client multiple times", func() {
-		It("Collector should accept connections", func(ctx SpecContext) {
-			Eventually(func() int {
-				resp, err := http.Get("http://localhost:8090/readyz")
-				if err != nil {
-					return 0
-				}
+	t.Run("same client subscribes and unsubscribes multiple times", func(t *testing.T) {
+		log, _ := start(t)
+		ctx := withTimeout(t, 10*time.Second)
+		waitReady(ctx, t, readyURL)
 
-				return resp.StatusCode
-			}).WithContext(ctx).MustPassRepeatedly(3).Should(Equal(200))
-
-			numConnections := 5
-			for numConnections > 0 {
-				numConnections--
-				clientCmd := exec.Command(clientBin, "--node-name", nodeName, "--no-output=true", "--addr", brokerAddr)
-				sessionClient, err := gexec.Start(clientCmd, GinkgoWriter, GinkgoWriter)
-				Expect(err).NotTo(HaveOccurred())
-				Eventually(ctx, session.Err).Should(gbytes.Say(fmt.Sprintf("\"broker.grpc-server\",\"msg\":\"received watch request\",\"node\":%q", nodeName)))
-				sessionClient.Kill()
-				Eventually(ctx, session.Err).Should(gbytes.Say(fmt.Sprintf("\"broker.grpc-server\",\"msg\":\"stream deleted\",\"subscriber\":%q", nodeName)))
-			}
-		}, SpecTimeout(time.Second*10))
+		for range 5 {
+			kill := startClient(t, "--node-name", nodeName, "--no-output=true", "--addr", brokerAddr)
+			waitLog(ctx, t, log, fmt.Sprintf(`"broker.grpc-server","msg":"received watch request","node":%q`, nodeName))
+			kill()
+			waitLog(ctx, t, log, fmt.Sprintf(`"broker.grpc-server","msg":"stream deleted","subscriber":%q`, nodeName))
+		}
 	})
 
-	Describe("Subscribe 100 clients and exit", func() {
-		It("Collector should accept connections and then exit when terminated", func(ctx SpecContext) {
-			clientBuffer := gbytes.NewBuffer()
+	t.Run("collector exits with 100 clients connected", func(t *testing.T) {
+		_, stop := start(t)
+		ctx := withTimeout(t, 15*time.Second)
+		waitReady(ctx, t, readyURL)
 
-			Eventually(func() int {
-				resp, err := http.Get("http://localhost:8090/readyz")
-				if err != nil {
-					return 0
-				}
+		startClient(t, "--node-name", nodeName, "--no-output=true", "--num-clients=100", "--addr", brokerAddr)
+		// Wait for all clients to connect.
+		eventually(ctx, t, func(c *assert.CollectT) {
+			_, body, err := httpGet(ctx, "http://localhost"+metricsAddr+"/metrics")
+			assert.NoError(c, err)
+			assert.Contains(c, body, "meta_collector_server_subscribers 100")
+		})
 
-				return resp.StatusCode
-			}).WithContext(ctx).MustPassRepeatedly(3).Should(Equal(200))
-
-			// Spawn 100 clients.
-			clientCmd := exec.Command(clientBin, "--node-name", nodeName, "--no-output=true", "--num-clients=100", "--addr", brokerAddr)
-			_, err = gexec.Start(clientCmd, clientBuffer, clientBuffer)
-			Expect(err).NotTo(HaveOccurred())
-
-			// Wait for all clients to connect.
-			Eventually(ctx, func(g Gomega) bool {
-				resp, err := http.Get("http://localhost:8085/metrics")
-				g.Expect(err).NotTo(HaveOccurred())
-				defer func() {
-					_ = resp.Body.Close()
-				}()
-
-				body, err := io.ReadAll(resp.Body)
-
-				g.Expect(err).NotTo(HaveOccurred())
-
-				return strings.Contains(string(body), "meta_collector_server_subscribers 100")
-			}).WithContext(ctx).Should(BeTrue())
-
-			// Give time to informers to sync, otherwise strange errors occur.
-			time.Sleep(time.Millisecond * 500)
-
-		}, SpecTimeout(time.Second*15))
+		// Give time to informers to sync, otherwise strange errors occur.
+		time.Sleep(500 * time.Millisecond)
+		// Stop the collector here, while the clients are still connected: they are killed at the end of the test.
+		stop()
 	})
-})
+}

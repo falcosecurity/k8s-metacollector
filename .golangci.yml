@@ -25,7 +25,6 @@ linters:
     - exptostd
     - fatcontext
     - forcetypeassert
-    - ginkgolinter
     - gocheckcompilerdirectives
     - goconst
     - gocritic
@@ -193,6 +192,10 @@ linters:
           - gosec
         path: .*_test\.go
         text: Potential hardcoded credentials
+      - linters:
+          - gosec
+        path: .*_test\.go
+        text: Subprocess launched with
       # Exclude whitespace linter from test files
       - path: _test\.go
         linters:

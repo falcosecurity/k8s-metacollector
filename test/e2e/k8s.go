@@ -98,6 +98,9 @@ func (dpl *Deployer) CleanUp(ctx context.Context, t testing.TestingT, writer io.
 		var err error
 
 		for !k8serrors.IsNotFound(err) {
+			if ctx.Err() != nil {
+				return fmt.Errorf("namespace %s not deleted: %w", ns, ctx.Err())
+			}
 			time.Sleep(5 * time.Second)
 			_, err = k8s.GetNamespaceContextE(t, ctx, &k8s.KubectlOptions{Logger: logger.New(NewLogger(writer))}, ns)
 		}
