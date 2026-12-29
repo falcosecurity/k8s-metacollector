@@ -107,8 +107,6 @@ jobs:
         with:
           go-version-file: 'go.mod'
           check-latest: true
-      - name: Setup ginkgo
-        run: go install github.com/onsi/ginkgo/v2/ginkgo
 
       - name: Create KIND Cluster
         uses: helm/kind-action@ea822c7bf1874f08e5a491df991c228edffc3376 # v1.15.2
@@ -118,7 +116,7 @@ jobs:
           config: ./test/e2e/kind/config.yaml
 
       - name: Run tests
-        run: ginkgo ./test/e2e/...
+        run: go test ./test/e2e/... -v -count=1 -timeout 1h
         env:
           NODENAME: kind-control-plane
 

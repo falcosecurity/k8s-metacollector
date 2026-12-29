@@ -82,7 +82,7 @@ NODENAME ?= minikube
 
 .PHONY: e2e-test
 e2e-test: ## Run e2e tests against a real cluster (requires NODENAME and a valid kubeconfig).
-	GOPATH=$(shell go env GOPATH) NODENAME=$(NODENAME) go test ./test/e2e/... -timeout 5m -coverprofile cover-e2e.out
+	GOPATH=$(shell go env GOPATH) NODENAME=$(NODENAME) go test ./test/e2e/... -count=1 -timeout 1h -coverprofile cover-e2e.out
 
 ##@ Build
 

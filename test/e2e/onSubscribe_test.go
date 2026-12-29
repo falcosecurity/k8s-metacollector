@@ -17,10 +17,11 @@ package e2e_test
 
 import (
 	"context"
+	"testing"
 	"time"
 
-	. "github.com/onsi/ginkgo/v2"
-	. "github.com/onsi/gomega"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -38,7 +39,7 @@ type expectedObject struct {
 }
 
 // lister returns the resources related to the given node.
-type lister func(ctx context.Context, node string) ([]expectedObject, error)
+type lister func(ctx context.Context, t *testing.T, node string) ([]expectedObject, error)
 
 // toExpected converts a list of resources to the objects expected by the subscriber.
 func toExpected[T any](items []T, err error, meta func(*T) *metav1.ObjectMeta) ([]expectedObject, error) {
@@ -53,8 +54,9 @@ func toExpected[T any](items []T, err error, meta func(*T) *metav1.ObjectMeta) (
 }
 
 var (
-	listPods lister = func(ctx context.Context, node string) ([]expectedObject, error) {
-		pods, err := deployer.ListPods(ctx, GinkgoT(), GinkgoWriter, node)
+	listPods lister = func(ctx context.Context, t *testing.T, node string) ([]expectedObject, error) {
+		t.Helper()
+		pods, err := deployer.ListPods(ctx, t, t.Output(), node)
 		if err != nil {
 			return nil, err
 		}
@@ -64,128 +66,127 @@ var (
 		}
 		return objs, nil
 	}
-	listDeployments lister = func(ctx context.Context, node string) ([]expectedObject, error) {
-		items, err := deployer.ListDeployments(ctx, GinkgoT(), GinkgoWriter, node)
+	listDeployments lister = func(ctx context.Context, t *testing.T, node string) ([]expectedObject, error) {
+		t.Helper()
+		items, err := deployer.ListDeployments(ctx, t, t.Output(), node)
 		return toExpected(items, err, func(o *appsv1.Deployment) *metav1.ObjectMeta { return &o.ObjectMeta })
 	}
-	listReplicaSets lister = func(ctx context.Context, node string) ([]expectedObject, error) {
-		items, err := deployer.ListReplicaSets(ctx, GinkgoT(), GinkgoWriter, node)
+	listReplicaSets lister = func(ctx context.Context, t *testing.T, node string) ([]expectedObject, error) {
+		t.Helper()
+		items, err := deployer.ListReplicaSets(ctx, t, t.Output(), node)
 		return toExpected(items, err, func(o *appsv1.ReplicaSet) *metav1.ObjectMeta { return &o.ObjectMeta })
 	}
-	listReplicationControllers lister = func(ctx context.Context, node string) ([]expectedObject, error) {
-		items, err := deployer.ListReplicationControllers(ctx, GinkgoT(), GinkgoWriter, node)
+	listReplicationControllers lister = func(ctx context.Context, t *testing.T, node string) ([]expectedObject, error) {
+		t.Helper()
+		items, err := deployer.ListReplicationControllers(ctx, t, t.Output(), node)
 		return toExpected(items, err, func(o *corev1.ReplicationController) *metav1.ObjectMeta { return &o.ObjectMeta })
 	}
-	listDaemonSets lister = func(ctx context.Context, node string) ([]expectedObject, error) {
-		items, err := deployer.ListDaemonsets(ctx, GinkgoT(), GinkgoWriter, node)
+	listDaemonSets lister = func(ctx context.Context, t *testing.T, node string) ([]expectedObject, error) {
+		t.Helper()
+		items, err := deployer.ListDaemonsets(ctx, t, t.Output(), node)
 		return toExpected(items, err, func(o *appsv1.DaemonSet) *metav1.ObjectMeta { return &o.ObjectMeta })
 	}
-	listServices lister = func(ctx context.Context, node string) ([]expectedObject, error) {
-		items, err := deployer.ListServices(ctx, GinkgoT(), GinkgoWriter, node)
+	listServices lister = func(ctx context.Context, t *testing.T, node string) ([]expectedObject, error) {
+		t.Helper()
+		items, err := deployer.ListServices(ctx, t, t.Output(), node)
 		return toExpected(items, err, func(o *corev1.Service) *metav1.ObjectMeta { return &o.ObjectMeta })
 	}
-	listNamespaces lister = func(ctx context.Context, node string) ([]expectedObject, error) {
-		items, err := deployer.ListNamespaces(ctx, GinkgoT(), GinkgoWriter, node)
+	listNamespaces lister = func(ctx context.Context, t *testing.T, node string) ([]expectedObject, error) {
+		t.Helper()
+		items, err := deployer.ListNamespaces(ctx, t, t.Output(), node)
 		return toExpected(items, err, func(o *corev1.Namespace) *metav1.ObjectMeta { return &o.ObjectMeta })
 	}
 )
 
-// subscribe creates a client for the given node and starts watching. The subscription lives until the
-// end of the spec: it must not use the context of the setup node, which Ginkgo cancels when the node returns.
-func subscribe(node string) *e2e.Client {
+// subscribe creates a client for the given node and starts watching, until the end of the test.
+func subscribe(t *testing.T, node string) *e2e.Client {
+	t.Helper()
 	client, err := e2e.NewClient(node, "45000")
-	Expect(err).NotTo(HaveOccurred())
-	DeferCleanup(client.Close)
-
-	ctx, cancel := context.WithCancel(context.Background())
-	DeferCleanup(cancel)
-	Expect(client.Watch(ctx)).To(Succeed())
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = client.Close() })
+	require.NoError(t, client.Watch(t.Context()))
 
 	return &client
 }
 
-var _ = Describe("Clients on subscribe", func() {
-	var client *e2e.Client
-
-	Describe("Subscribe a new client", func() {
-		BeforeEach(func() {
-			client = subscribe(nodeName)
+func testOnSubscribe(t *testing.T) {
+	for _, test := range []struct {
+		name string
+		kind string
+		list lister
+	}{
+		{"pods", resource.Pod, listPods},
+		{"deployments", resource.Deployment, listDeployments},
+		{"replicasets", resource.ReplicaSet, listReplicaSets},
+		{"replication controllers", resource.ReplicationController, listReplicationControllers},
+		{"daemonsets", resource.Daemonset, listDaemonSets},
+		{"services", resource.Service, listServices},
+		{"namespaces", resource.Namespace, listNamespaces},
+	} {
+		t.Run("create event for each of the "+test.name+" related to the node", func(t *testing.T) {
+			checkCreateEvents(t, test.kind, test.list)
 		})
+	}
 
-		DescribeTable("Should get a create event for each resource related to the node",
-			func(ctx SpecContext, kind string, list lister) {
-				objs, err := list(ctx, nodeName)
-				Expect(err).NotTo(HaveOccurred())
-				Expect(objs).NotTo(BeEmpty(), "no %s found for node %q", kind, nodeName)
-
-				for _, obj := range objs {
-					wantMeta, err := e2e.MetaToString(obj.meta.DeepCopy())
-					Expect(err).NotTo(HaveOccurred())
-					var wantStatus string
-					if obj.podStatus != nil {
-						wantStatus, err = e2e.PodStatusToString(obj.podStatus)
-						Expect(err).NotTo(HaveOccurred())
-					}
-
-					Eventually(func(g Gomega) {
-						evt, ok := client.Get(string(obj.meta.UID))
-						g.Expect(ok).To(BeTrue(), "no event received for %s %s/%s", kind, obj.meta.Namespace, obj.meta.Name)
-						g.Expect(evt.GetReason()).To(Equal(events.Create))
-						g.Expect(evt.GetKind()).To(Equal(kind))
-						g.Expect(evt.GetMeta()).To(Equal(wantMeta))
-						if obj.podStatus != nil {
-							g.Expect(evt.GetStatus()).To(Equal(wantStatus))
-						}
-					}).WithContext(ctx).Should(Succeed())
-				}
-
-				// No events for resources unrelated to the node.
-				// The initial sync sends each resource once, even if both its own collector and its pods trigger it.
-				Consistently(func() map[string]int {
-					creates := map[string]int{}
-					for _, obj := range objs {
-						for _, evt := range client.History(string(obj.meta.UID)) {
-							if evt.GetReason() == events.Create {
-								creates[obj.meta.Namespace+"/"+obj.meta.Name]++
-							}
-						}
-					}
-					return creates
-				}, 3*time.Second, time.Second).WithContext(ctx).Should(HaveEach(1), "duplicate events for %s", kind)
-
-				expected := make(map[string]struct{}, len(objs))
-				for _, obj := range objs {
-					expected[string(obj.meta.UID)] = struct{}{}
-				}
-				Consistently(func() []string {
-					var unexpected []string
-					for _, evt := range client.EventsForKind(kind) {
-						if _, ok := expected[evt.GetUid()]; !ok {
-							unexpected = append(unexpected, evt.GetReason()+" "+evt.GetMeta())
-						}
-					}
-					return unexpected
-				}, 3*time.Second, time.Second).WithContext(ctx).Should(BeEmpty(), "events for %s not related to node %q", kind, nodeName)
-			},
-			Entry("pods", resource.Pod, listPods, SpecTimeout(2*time.Minute)),
-			Entry("deployments", resource.Deployment, listDeployments, SpecTimeout(2*time.Minute)),
-			Entry("replicasets", resource.ReplicaSet, listReplicaSets, SpecTimeout(2*time.Minute)),
-			Entry("replication controllers", resource.ReplicationController, listReplicationControllers, SpecTimeout(2*time.Minute)),
-			Entry("daemonsets", resource.Daemonset, listDaemonSets, SpecTimeout(2*time.Minute)),
-			Entry("services", resource.Service, listServices, SpecTimeout(2*time.Minute)),
-			Entry("namespaces", resource.Namespace, listNamespaces, SpecTimeout(2*time.Minute)),
-		)
-	})
-
-	Describe("Subscribe a new client for non existing node", func() {
-		BeforeEach(func() {
-			client = subscribe("no-node-exists")
+	t.Run("no events for a non existing node", func(t *testing.T) {
+		client := subscribe(t, "no-node-exists")
+		consistently(5*time.Second, func() {
+			require.Zero(t, client.NumMessages())
 		})
-
-		It("Should not receive events at all", func(ctx SpecContext) {
-			Consistently(func() int {
-				return client.NumMessages()
-			}, 5*time.Second, time.Second).WithContext(ctx).Should(BeZero())
-		}, SpecTimeout(time.Minute))
 	})
-})
+}
+
+// checkCreateEvents checks that a new client gets exactly one create event for each listed resource, and no events for
+// other resources of the same kind.
+func checkCreateEvents(t *testing.T, kind string, list lister) {
+	t.Helper()
+	client := subscribe(t, nodeName)
+	ctx := withTimeout(t, 2*time.Minute)
+
+	objs, err := list(ctx, t, nodeName)
+	require.NoError(t, err)
+	require.NotEmpty(t, objs, "no %s found for node %q", kind, nodeName)
+
+	expected := make(map[string]struct{}, len(objs))
+	for _, obj := range objs {
+		expected[string(obj.meta.UID)] = struct{}{}
+
+		wantMeta, err := e2e.MetaToString(obj.meta.DeepCopy())
+		require.NoError(t, err)
+		var wantStatus string
+		if obj.podStatus != nil {
+			wantStatus, err = e2e.PodStatusToString(obj.podStatus)
+			require.NoError(t, err)
+		}
+
+		eventually(ctx, t, func(c *assert.CollectT) {
+			evt, ok := client.Get(string(obj.meta.UID))
+			require.True(c, ok, "no event received for %s %s/%s", kind, obj.meta.Namespace, obj.meta.Name)
+			assert.Equal(c, events.Create, evt.GetReason())
+			assert.Equal(c, kind, evt.GetKind())
+			assert.Equal(c, wantMeta, evt.GetMeta())
+			if obj.podStatus != nil {
+				assert.Equal(c, wantStatus, evt.GetStatus())
+			}
+		})
+	}
+
+	consistently(6*time.Second, func() {
+		// The initial sync sends each resource once, even if both its own collector and its pods trigger it.
+		for _, obj := range objs {
+			creates := 0
+			for _, evt := range client.History(string(obj.meta.UID)) {
+				if evt.GetReason() == events.Create {
+					creates++
+				}
+			}
+			require.Equal(t, 1, creates, "create events for %s %s/%s", kind, obj.meta.Namespace, obj.meta.Name)
+		}
+
+		// No events for resources unrelated to the node.
+		for _, evt := range client.EventsForKind(kind) {
+			require.Contains(t, expected, evt.GetUid(), "%s event for %s not related to node %q: %s",
+				evt.GetReason(), kind, nodeName, evt.GetMeta())
+		}
+	})
+}

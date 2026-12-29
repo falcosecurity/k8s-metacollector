@@ -16,14 +16,16 @@
 package e2e_test
 
 import (
+	"context"
 	"fmt"
 	"strings"
+	"testing"
 	"time"
 
 	"github.com/gruntwork-io/terratest/modules/k8s"
 	"github.com/gruntwork-io/terratest/modules/logger"
-	. "github.com/onsi/ginkgo/v2"
-	. "github.com/onsi/gomega"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	"k8s.io/apimachinery/pkg/util/rand"
 
 	"github.com/falcosecurity/k8s-metacollector/pkg/events"
@@ -95,194 +97,232 @@ spec:
     - port: 80
 `
 
-var _ = Describe("Clients on live changes", func() {
-	var (
-		client *e2e.Client
-		opts   *k8s.KubectlOptions
-	)
+func testLiveChanges(t *testing.T) {
+	t.Run("pod and its namespace", testLivePod)
+	t.Run("namespace deleted", testLiveNamespaceDeleted)
 
-	BeforeEach(func(ctx SpecContext) {
-		client = subscribe(nodeName)
-
-		// Each spec uses its own namespace, to not interfere with the resources checked by the other specs.
-		ns := "e2e-live-" + rand.String(5)
-		opts = k8s.NewKubectlOptions("", "", ns)
-		opts.Logger = logger.New(e2e.NewLogger(GinkgoWriter))
-		Expect(k8s.CreateNamespaceContextE(GinkgoT(), ctx, opts, ns)).To(Succeed())
-		// Wait for the namespace to be gone: the other specs list the pods on the node, terminating ones included.
-		DeferCleanup(func(ctx SpecContext) {
-			Expect(k8s.RunKubectlContextE(GinkgoT(), ctx, opts, "delete", "namespace", ns, "--wait=true", "--timeout=2m")).To(Succeed())
+	for _, test := range []struct {
+		name, kind, apiVersion, spec string
+	}{
+		{"replicaset", resource.ReplicaSet, "apps/v1", singleReplica + appsOwnerSelector},
+		{"deployment", resource.Deployment, "apps/v1", singleReplica + appsOwnerSelector},
+		{"daemonset", resource.Daemonset, "apps/v1", appsOwnerSelector},
+		{"replicationcontroller", resource.ReplicationController, "v1", singleReplica + "  selector:\n    app: owner"},
+	} {
+		t.Run(test.name+" followed through its pods on the node", func(t *testing.T) {
+			testLiveOwner(t, test.kind, test.apiVersion, test.spec)
 		})
+	}
+
+	t.Run("service selecting pods on the node", testLiveService)
+	t.Run("service no longer selecting pods on the node", testLiveServiceSelector)
+}
+
+// setupLive subscribes a client, and creates a namespace for the test, to not interfere with the resources checked by
+// the other tests.
+func setupLive(t *testing.T) (*e2e.Client, *k8s.KubectlOptions) {
+	t.Helper()
+	client := subscribe(t, nodeName)
+
+	ns := "e2e-live-" + rand.String(5)
+	opts := k8s.NewKubectlOptions("", "", ns)
+	opts.Logger = logger.New(e2e.NewLogger(t.Output()))
+	require.NoError(t, k8s.CreateNamespaceContextE(t, withTimeout(t, time.Minute), opts, ns))
+	// Wait for the namespace to be gone: the other tests list the pods on the node, terminating ones included.
+	t.Cleanup(func() {
+		assert.NoError(t, k8s.RunKubectlContextE(t, cleanupContext(t), opts, "delete", "namespace", ns,
+			"--ignore-not-found", "--wait=true", "--timeout=2m"))
 	})
+	return client, opts
+}
 
-	// expectEventSince waits until an event with the given reason, and metadata containing the given string, is
-	// received for the resource, among the events received after the first since ones.
-	expectEventSince := func(ctx SpecContext, uid string, since int, reason, metaContains string) {
-		Eventually(func() []string {
-			reasons := []string{}
-			for _, evt := range client.History(uid)[since:] {
-				if evt.GetReason() == reason && strings.Contains(evt.GetMeta(), metaContains) {
-					return nil
-				}
-				reasons = append(reasons, evt.GetReason())
+// expectEventSince waits until an event with the given reason, and metadata containing the given string, is
+// received for the resource, among the events received after the first since ones.
+func expectEventSince(ctx context.Context, t *testing.T, client *e2e.Client, uid string, since int, reason, metaContains string) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	eventually(ctx, t, func(c *assert.CollectT) {
+		reasons := []string{}
+		for _, evt := range client.History(uid)[since:] {
+			if evt.GetReason() == reason && strings.Contains(evt.GetMeta(), metaContains) {
+				return
 			}
-			return reasons
-		}).WithContext(ctx).WithTimeout(30*time.Second).Should(BeNil(),
-			"no %s event with %q in the metadata for %s, received", reason, metaContains, uid)
+			reasons = append(reasons, evt.GetReason())
+		}
+		assert.Fail(c, "event not received", "no %s event with %q in the metadata for %s, received %v", reason, metaContains, uid, reasons)
+	})
+}
+
+// expectEvent checks the whole history: e.g. a pod gets updates while it starts, after its create event.
+func expectEvent(ctx context.Context, t *testing.T, client *e2e.Client, uid, reason, metaContains string) {
+	t.Helper()
+	expectEventSince(ctx, t, client, uid, 0, reason, metaContains)
+}
+
+// kubectl runs the command, and returns its output.
+func kubectl(ctx context.Context, t *testing.T, opts *k8s.KubectlOptions, args ...string) string {
+	t.Helper()
+	out, err := k8s.RunKubectlAndGetOutputContextE(t, ctx, opts, args...)
+	require.NoError(t, err)
+	return out
+}
+
+// createLivePod creates a pod on the node, waits for it to be available, and returns its UID.
+func createLivePod(ctx context.Context, t *testing.T, opts *k8s.KubectlOptions) string {
+	t.Helper()
+	require.NoError(t, k8s.KubectlApplyFromStringContextE(t, ctx, opts, fmt.Sprintf(livePod, nodeName)))
+	require.NoError(t, k8s.WaitUntilPodAvailableContextE(t, ctx, opts, "live", 30, 2*time.Second))
+	pod, err := k8s.GetPodContextE(t, ctx, opts, "live")
+	require.NoError(t, err)
+	return string(pod.UID)
+}
+
+// namespaceUID returns the UID of the namespace of the test.
+func namespaceUID(ctx context.Context, t *testing.T, opts *k8s.KubectlOptions) string {
+	t.Helper()
+	ns, err := k8s.GetNamespaceContextE(t, ctx, opts, opts.Namespace)
+	require.NoError(t, err)
+	return string(ns.UID)
+}
+
+// createLiveService creates a service selecting the live pod, and returns its UID.
+func createLiveService(ctx context.Context, t *testing.T, opts *k8s.KubectlOptions) string {
+	t.Helper()
+	require.NoError(t, k8s.KubectlApplyFromStringContextE(t, ctx, opts, liveService))
+	svc, err := k8s.GetServiceContextE(t, ctx, opts, "live")
+	require.NoError(t, err)
+	return string(svc.UID)
+}
+
+func testLivePod(t *testing.T) {
+	client, opts := setupLive(t)
+	ctx := withTimeout(t, 2*time.Minute)
+	podUID := createLivePod(ctx, t, opts)
+	nsUID := namespaceUID(ctx, t, opts)
+
+	expectEvent(ctx, t, client, podUID, events.Create, "")
+	expectEvent(ctx, t, client, nsUID, events.Create, "")
+
+	kubectl(ctx, t, opts, "label", "pod", "live", "version=v2")
+	expectEvent(ctx, t, client, podUID, events.Update, `"version":"v2"`)
+
+	since := len(client.History(nsUID))
+	kubectl(ctx, t, opts, "label", "namespace", opts.Namespace, "version=v2")
+	expectEventSince(ctx, t, client, nsUID, since, events.Update, `"version":"v2"`)
+
+	kubectl(ctx, t, opts, "delete", "pod", "live", "--wait=true")
+	expectEvent(ctx, t, client, podUID, events.Delete, "")
+	// The namespace still exists, but no longer has pods on the node.
+	expectEvent(ctx, t, client, nsUID, events.Delete, "")
+}
+
+// A namespace is removed only once its pods are gone, so its delete event comes from its last pod leaving the node.
+func testLiveNamespaceDeleted(t *testing.T) {
+	client, opts := setupLive(t)
+	ctx := withTimeout(t, 2*time.Minute)
+	podUID := createLivePod(ctx, t, opts)
+	nsUID := namespaceUID(ctx, t, opts)
+	expectEvent(ctx, t, client, nsUID, events.Create, "")
+
+	kubectl(ctx, t, opts, "delete", "namespace", opts.Namespace, "--wait=true")
+	expectEvent(ctx, t, client, podUID, events.Delete, "")
+	expectEvent(ctx, t, client, nsUID, events.Delete, "")
+}
+
+func testLiveOwner(t *testing.T, kind, apiVersion, spec string) {
+	t.Helper()
+	client, opts := setupLive(t)
+	ctx := withTimeout(t, 3*time.Minute)
+	require.NoError(t, k8s.KubectlApplyFromStringContextE(t, ctx, opts, fmt.Sprintf(gatedOwner, apiVersion, kind, spec, nodeName)))
+	// Remove the pods before their owners: the other tests list the pods on the node and fetch their owners.
+	t.Cleanup(func() {
+		assert.NoError(t, k8s.RunKubectlContextE(t, cleanupContext(t), opts, "delete",
+			"deployments,replicasets,daemonsets,replicationcontrollers,pods", "--all", "--cascade=foreground", "--wait=true"))
+	})
+	uid := kubectl(ctx, t, opts, "get", kind, "owner", "-o", "jsonpath={.metadata.uid}")
+
+	// gatedPod returns the pod of the owner waiting behind the scheduling gate.
+	gatedPod := func() string {
+		ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+		defer cancel()
+		var name string
+		eventually(ctx, t, func(c *assert.CollectT) {
+			var err error
+			name, err = k8s.RunKubectlAndGetOutputContextE(t, ctx, opts, "get", "pods", "-l", "app=owner",
+				"-o", "jsonpath={.items[?(@.spec.schedulingGates)].metadata.name}")
+			assert.NoError(c, err)
+			assert.NotEmpty(c, name, "no pod behind the scheduling gate")
+		})
+		return name
+	}
+	ungate := func(pod string) {
+		kubectl(ctx, t, opts, "patch", "pod", pod, "--type=json", "-p", `[{"op":"remove","path":"/spec/schedulingGates"}]`)
 	}
 
-	// expectEvent checks the whole history: e.g. a pod gets updates while it starts, after its create event.
-	expectEvent := func(ctx SpecContext, uid, reason, metaContains string) {
-		expectEventSince(ctx, uid, 0, reason, metaContains)
-	}
+	pod := gatedPod()
+	require.Empty(t, client.History(uid), "the %s has no pods on the node yet", kind)
 
-	kubectl := func(ctx SpecContext, args ...string) string {
-		out, err := k8s.RunKubectlAndGetOutputContextE(GinkgoT(), ctx, opts, args...)
-		Expect(err).NotTo(HaveOccurred())
-		return out
-	}
+	t.Log("scheduling its pod on the node")
+	// Only the pod reaching the node can trigger the owner: its status stays the same, the pod is never ready.
+	ungate(pod)
+	expectEvent(ctx, t, client, uid, events.Create, "")
 
-	createLivePod := func(ctx SpecContext) string {
-		Expect(k8s.KubectlApplyFromStringContextE(GinkgoT(), ctx, opts, fmt.Sprintf(livePod, nodeName))).To(Succeed())
-		Expect(k8s.WaitUntilPodAvailableContextE(GinkgoT(), ctx, opts, "live", 30, 2*time.Second)).To(Succeed())
-		pod, err := k8s.GetPodContextE(GinkgoT(), ctx, opts, "live")
-		Expect(err).NotTo(HaveOccurred())
-		return string(pod.UID)
-	}
+	t.Log("changing its metadata")
+	since := len(client.History(uid))
+	kubectl(ctx, t, opts, "label", kind, "owner", "version=v2")
+	expectEventSince(ctx, t, client, uid, since, events.Update, `"version":"v2"`)
 
-	It("Should send create, update and delete events for a pod and its namespace", func(ctx SpecContext) {
-		podUID := createLivePod(ctx)
-		ns, err := k8s.GetNamespaceContextE(GinkgoT(), ctx, opts, opts.Namespace)
-		Expect(err).NotTo(HaveOccurred())
-		nsUID := string(ns.UID)
+	t.Log("removing its last pod from the node")
+	// The replacement pod stays behind the gate, off the node.
+	since = len(client.History(uid))
+	kubectl(ctx, t, opts, "delete", "pod", pod, "--wait=true")
+	expectEventSince(ctx, t, client, uid, since, events.Delete, "")
 
-		expectEvent(ctx, podUID, events.Create, "")
-		expectEvent(ctx, nsUID, events.Create, "")
+	t.Log("scheduling a pod on the node again")
+	since = len(client.History(uid))
+	ungate(gatedPod())
+	expectEventSince(ctx, t, client, uid, since, events.Create, "")
 
-		Expect(k8s.RunKubectlContextE(GinkgoT(), ctx, opts, "label", "pod", "live", "version=v2")).To(Succeed())
-		expectEvent(ctx, podUID, events.Update, `"version":"v2"`)
+	t.Log("deleting it while its pod stays on the node")
+	since = len(client.History(uid))
+	kubectl(ctx, t, opts, "delete", kind, "owner", "--cascade=orphan", "--wait=true")
+	expectEventSince(ctx, t, client, uid, since, events.Delete, "")
 
-		since := len(client.History(nsUID))
-		Expect(k8s.RunKubectlContextE(GinkgoT(), ctx, opts, "label", "namespace", opts.Namespace, "version=v2")).To(Succeed())
-		expectEventSince(ctx, nsUID, since, events.Update, `"version":"v2"`)
+	// Each step sends exactly one event: no duplicates from the owner being triggered by its pods as well.
+	consistently(3*time.Second, func() {
+		history := client.History(uid)
+		reasons := make([]string, 0, len(history))
+		for _, evt := range history {
+			reasons = append(reasons, evt.GetReason())
+		}
+		require.Equal(t, []string{events.Create, events.Update, events.Delete, events.Create, events.Delete}, reasons)
+	})
+}
 
-		Expect(k8s.RunKubectlContextE(GinkgoT(), ctx, opts, "delete", "pod", "live", "--wait=true")).To(Succeed())
-		expectEvent(ctx, podUID, events.Delete, "")
-		// The namespace still exists, but no longer has pods on the node.
-		expectEvent(ctx, nsUID, events.Delete, "")
-	}, SpecTimeout(2*time.Minute))
+func testLiveService(t *testing.T) {
+	client, opts := setupLive(t)
+	ctx := withTimeout(t, 2*time.Minute)
+	createLivePod(ctx, t, opts)
+	svcUID := createLiveService(ctx, t, opts)
+	expectEvent(ctx, t, client, svcUID, events.Create, "")
 
-	// A namespace is removed only once its pods are gone, so its delete event comes from its last pod leaving the node.
-	It("Should send delete events when the namespace is deleted", func(ctx SpecContext) {
-		podUID := createLivePod(ctx)
-		ns, err := k8s.GetNamespaceContextE(GinkgoT(), ctx, opts, opts.Namespace)
-		Expect(err).NotTo(HaveOccurred())
-		nsUID := string(ns.UID)
-		expectEvent(ctx, nsUID, events.Create, "")
+	since := len(client.History(svcUID))
+	kubectl(ctx, t, opts, "label", "service", "live", "version=v2")
+	expectEventSince(ctx, t, client, svcUID, since, events.Update, `"version":"v2"`)
 
-		Expect(k8s.RunKubectlContextE(GinkgoT(), ctx, opts, "delete", "namespace", opts.Namespace, "--wait=true")).To(Succeed())
-		expectEvent(ctx, podUID, events.Delete, "")
-		expectEvent(ctx, nsUID, events.Delete, "")
-		// Recreate it, for the cleanup.
-		Expect(k8s.CreateNamespaceContextE(GinkgoT(), ctx, opts, opts.Namespace)).To(Succeed())
-	}, SpecTimeout(2*time.Minute))
+	since = len(client.History(svcUID))
+	kubectl(ctx, t, opts, "delete", "service", "live", "--wait=true")
+	expectEventSince(ctx, t, client, svcUID, since, events.Delete, "")
+}
 
-	DescribeTable("Should follow an owner through its pods on the node",
-		func(ctx SpecContext, kind, apiVersion, spec string) {
-			Expect(k8s.KubectlApplyFromStringContextE(GinkgoT(), ctx, opts,
-				fmt.Sprintf(gatedOwner, apiVersion, kind, spec, nodeName))).To(Succeed())
-			// Remove the pods before their owners: the other specs list the pods on the node and fetch their owners.
-			DeferCleanup(func(ctx SpecContext) {
-				kubectl(ctx, "delete", "deployments,replicasets,daemonsets,replicationcontrollers,pods", "--all",
-					"--cascade=foreground", "--wait=true")
-			})
-			uid := kubectl(ctx, "get", kind, "owner", "-o", "jsonpath={.metadata.uid}")
+func testLiveServiceSelector(t *testing.T) {
+	client, opts := setupLive(t)
+	ctx := withTimeout(t, 2*time.Minute)
+	createLivePod(ctx, t, opts)
+	svcUID := createLiveService(ctx, t, opts)
+	expectEvent(ctx, t, client, svcUID, events.Create, "")
 
-			// gatedPod returns the pod of the owner waiting behind the scheduling gate.
-			gatedPod := func() string {
-				var name string
-				Eventually(func() string {
-					name = kubectl(ctx, "get", "pods", "-l", "app=owner", "-o", "jsonpath={.items[?(@.spec.schedulingGates)].metadata.name}")
-					return name
-				}).WithContext(ctx).WithTimeout(30 * time.Second).ShouldNot(BeEmpty())
-				return name
-			}
-			ungate := func(pod string) {
-				kubectl(ctx, "patch", "pod", pod, "--type=json", "-p", `[{"op":"remove","path":"/spec/schedulingGates"}]`)
-			}
-
-			pod := gatedPod()
-			Expect(client.History(uid)).To(BeEmpty(), "the %s has no pods on the node yet", kind)
-
-			By("scheduling its pod on the node")
-			// Only the pod reaching the node can trigger the owner: its status stays the same, the pod is never ready.
-			ungate(pod)
-			expectEvent(ctx, uid, events.Create, "")
-
-			By("changing its metadata")
-			since := len(client.History(uid))
-			kubectl(ctx, "label", kind, "owner", "version=v2")
-			expectEventSince(ctx, uid, since, events.Update, `"version":"v2"`)
-
-			By("removing its last pod from the node")
-			// The replacement pod stays behind the gate, off the node.
-			since = len(client.History(uid))
-			kubectl(ctx, "delete", "pod", pod, "--wait=true")
-			expectEventSince(ctx, uid, since, events.Delete, "")
-
-			By("scheduling a pod on the node again")
-			since = len(client.History(uid))
-			ungate(gatedPod())
-			expectEventSince(ctx, uid, since, events.Create, "")
-
-			By("deleting it while its pod stays on the node")
-			since = len(client.History(uid))
-			kubectl(ctx, "delete", kind, "owner", "--cascade=orphan", "--wait=true")
-			expectEventSince(ctx, uid, since, events.Delete, "")
-
-			// Each step sends exactly one event: no duplicates from the owner being triggered by its pods as well.
-			Consistently(func() []string {
-				history := client.History(uid)
-				reasons := make([]string, 0, len(history))
-				for _, evt := range history {
-					reasons = append(reasons, evt.GetReason())
-				}
-				return reasons
-			}, 3*time.Second, time.Second).WithContext(ctx).Should(Equal(
-				[]string{events.Create, events.Update, events.Delete, events.Create, events.Delete}))
-		},
-		Entry("replicaset", resource.ReplicaSet, "apps/v1", singleReplica+appsOwnerSelector, SpecTimeout(3*time.Minute)),
-		Entry("deployment", resource.Deployment, "apps/v1", singleReplica+appsOwnerSelector, SpecTimeout(3*time.Minute)),
-		Entry("daemonset", resource.Daemonset, "apps/v1", appsOwnerSelector, SpecTimeout(3*time.Minute)),
-		Entry("replicationcontroller", resource.ReplicationController, "v1", singleReplica+"  selector:\n    app: owner",
-			SpecTimeout(3*time.Minute)),
-	)
-
-	It("Should send create, update and delete events for a service selecting pods on the node", func(ctx SpecContext) {
-		createLivePod(ctx)
-		Expect(k8s.KubectlApplyFromStringContextE(GinkgoT(), ctx, opts, liveService)).To(Succeed())
-		svcUID := kubectl(ctx, "get", "service", "live", "-o", "jsonpath={.metadata.uid}")
-		expectEvent(ctx, svcUID, events.Create, "")
-
-		since := len(client.History(svcUID))
-		kubectl(ctx, "label", "service", "live", "version=v2")
-		expectEventSince(ctx, svcUID, since, events.Update, `"version":"v2"`)
-
-		since = len(client.History(svcUID))
-		kubectl(ctx, "delete", "service", "live", "--wait=true")
-		expectEventSince(ctx, svcUID, since, events.Delete, "")
-	}, SpecTimeout(2*time.Minute))
-
-	It("Should send a delete event when a service no longer selects pods on the node", func(ctx SpecContext) {
-		createLivePod(ctx)
-		Expect(k8s.KubectlApplyFromStringContextE(GinkgoT(), ctx, opts, liveService)).To(Succeed())
-		svc, err := k8s.GetServiceContextE(GinkgoT(), ctx, opts, "live")
-		Expect(err).NotTo(HaveOccurred())
-		svcUID := string(svc.UID)
-
-		expectEvent(ctx, svcUID, events.Create, "")
-
-		Expect(k8s.RunKubectlContextE(GinkgoT(), ctx, opts, "patch", "service", "live", "-p", `{"spec":{"selector":{"app":"none"}}}`)).To(Succeed())
-		expectEvent(ctx, svcUID, events.Delete, "")
-	}, SpecTimeout(2*time.Minute))
-})
+	kubectl(ctx, t, opts, "patch", "service", "live", "-p", `{"spec":{"selector":{"app":"none"}}}`)
+	expectEvent(ctx, t, client, svcUID, events.Delete, "")
+}
