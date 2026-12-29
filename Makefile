@@ -4,8 +4,6 @@ IMG ?= controller:latest
 HELM ?= helm
 HELM_DOCS ?= helm-docs
 chart ?= chart/k8s-metacollector
-# ENVTEST_K8S_VERSION refers to the version of kubebuilder assets to be downloaded by envtest binary.
-ENVTEST_K8S_VERSION = 1.35.0
 
 # Get the currently used golang install path (in GOPATH/bin, unless GOBIN is set)
 ifeq (,$(shell go env GOBIN))
@@ -54,8 +52,8 @@ vet: ## Run go vet against code.
 test: fmt vet unit-test ## Format, vet and run unit tests.
 
 .PHONY: unit-test
-unit-test: envtest ## Run unit tests with the race detector.
-	KUBEBUILDER_ASSETS="$(shell $(ENVTEST) use $(ENVTEST_K8S_VERSION) --bin-dir $(LOCALBIN) -p path)" go test -race $(shell go list ./... | grep -v /test/e2e | grep -v /chart/) -coverprofile cover.out
+unit-test: ## Run unit tests with the race detector.
+	go test -race $(shell go list ./... | grep -v /test/e2e | grep -v /chart/) -coverprofile cover.out
 
 .PHONY: chart-lint
 chart-lint: ## Lint the Helm chart.
@@ -118,19 +116,6 @@ ifndef ignore-not-found
 endif
 
 ##@ Build Dependencies
-
-## Location to install dependencies to
-LOCALBIN ?= $(shell pwd)/bin
-$(LOCALBIN):
-	mkdir -p $(LOCALBIN)
-
-## Tool Binaries
-ENVTEST ?= $(LOCALBIN)/setup-envtest
-
-.PHONY: envtest
-envtest: $(ENVTEST) ## Download envtest-setup locally if necessary.
-$(ENVTEST): $(LOCALBIN)
-	test -s $(LOCALBIN)/setup-envtest || GOBIN=$(LOCALBIN) go install sigs.k8s.io/controller-runtime/tools/setup-envtest@latest
 
 # Install gci if not available
 gci:
