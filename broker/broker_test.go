@@ -18,6 +18,8 @@ package broker
 import (
 	"context"
 	"net"
+	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -149,9 +151,12 @@ func TestBrokerRoutesEventsToSubscribers(t *testing.T) {
 	require.Equal(t, "both", recvEvent(t, stream2).GetUid())
 
 	// Dispatched events are counted once per subscriber that received them.
-	require.InDelta(t, createBefore+1, dispatched(events.Create), 0)
-	require.InDelta(t, updateBefore+1, dispatched(events.Update), 0)
-	require.InDelta(t, deleteBefore+2, dispatched(events.Delete), 0)
+	// They are counted right after being sent, so they may be received before being counted.
+	require.Eventually(t, func() bool {
+		return dispatched(events.Create) == createBefore+1 &&
+			dispatched(events.Update) == updateBefore+1 &&
+			dispatched(events.Delete) == deleteBefore+2
+	}, timeout, 10*time.Millisecond)
 
 	// Disconnected subscribers are unsubscribed from the collectors.
 	clientCancel()
@@ -170,6 +175,83 @@ func TestBrokerRoutesEventsToSubscribers(t *testing.T) {
 		require.NoError(t, err)
 	case <-time.After(timeout):
 		require.FailNow(t, "broker did not stop")
+	}
+}
+
+// startBroker starts a broker with a subscriber for each of the nodes. It returns the queue of the broker, and the
+// stream and the UID of each subscriber.
+func startBroker(t *testing.T, kind string, nodes ...string) (
+	queue *BlockingChannel, streams map[string]metadata.Metadata_WatchClient, uids map[string]string) {
+	t.Helper()
+
+	collectorChan := make(subscriber.SubsChan, 2*len(nodes))
+	queue = NewBlockingChannel(1)
+	addr := freeAddr(t)
+	br, err := New(logr.Discard(), queue, map[string]subscriber.SubsChan{kind: collectorChan}, WithAddress(addr))
+	require.NoError(t, err)
+	go func() { _ = br.Start(t.Context()) }()
+
+	streams = make(map[string]metadata.Metadata_WatchClient, len(nodes))
+	for _, node := range nodes {
+		streams[node] = watch(t, t.Context(), addr, node, kind)
+	}
+	return queue, streams, subscriberUIDs(t, collectorChan, len(nodes))
+}
+
+// A subscriber that does not read its stream must not hold back the others.
+func TestBrokerStalledSubscriberDoesNotBlockOthers(t *testing.T) {
+	t.Parallel()
+
+	const kind = "TestBrokerStalledSubscriberKind"
+	const stalledEvents = 3000
+	queue, streams, uids := startBroker(t, kind, "stalled", "healthy")
+	dispatched := dispatchedEvents.WithLabelValues(kind, events.Create)
+	before := testutil.ToFloat64(dispatched)
+
+	// More than what the flow control window of the stream can hold.
+	meta := strings.Repeat("x", 1024)
+	pushCtx, pushCancel := context.WithTimeout(t.Context(), timeout)
+	defer pushCancel()
+	push := func(uid, sub string) {
+		queue.Push(pushCtx, &events.Event{
+			Event: &metadata.Event{Reason: events.Create, Uid: uid, Kind: kind, Meta: &meta},
+			Subs:  fields.Subscribers{sub: {}},
+		})
+	}
+	for range stalledEvents {
+		push("stalled", uids["stalled"])
+	}
+	push("healthy", uids["healthy"])
+	require.NoError(t, pushCtx.Err(), "the stalled subscriber blocked the queue")
+	require.Equal(t, "healthy", recvEvent(t, streams["healthy"]).GetUid())
+
+	// The events still waiting to be sent are not counted as dispatched.
+	require.Less(t, testutil.ToFloat64(dispatched)-before, float64(stalledEvents/2))
+}
+
+// A subscriber that keeps reading must get all the events of a burst, in order, even when it is slower than the
+// collectors: a node with many resources gets such a burst each time it subscribes.
+func TestBrokerSlowSubscriberReceivesWholeBurst(t *testing.T) {
+	t.Parallel()
+
+	const kind = "TestBrokerSlowSubscriberKind"
+	const burst = 10000
+	queue, streams, uids := startBroker(t, kind, "slow")
+
+	go func() {
+		meta := strings.Repeat("x", 1024)
+		for i := range burst {
+			queue.Push(t.Context(), &events.Event{
+				Event: &metadata.Event{Reason: events.Create, Uid: strconv.Itoa(i), Kind: kind, Meta: &meta},
+				Subs:  fields.Subscribers{uids["slow"]: {}},
+			})
+		}
+	}()
+
+	// Do not read until the burst is well ahead of the subscriber.
+	time.Sleep(300 * time.Millisecond)
+	for i := range burst {
+		require.Equal(t, strconv.Itoa(i), recvEvent(t, streams["slow"]).GetUid())
 	}
 }
 
