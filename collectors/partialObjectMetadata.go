@@ -67,6 +67,8 @@ type ObjectMetaCollector struct {
 	resource *metav1.PartialObjectMetadata
 	// podMatchingFields returns a list options used to list existing pods previously indexed on a field.
 	podMatchingFields func(metadata *metav1.ObjectMeta) client.ListOption
+	// listPods lists the pods related to the resource.
+	listPods podLister
 	// dispatcherChan is the channel where the dispatcher pushes the new requests to be enqueued and
 	// processed by the reconciler.
 	dispatcherChan chan event.GenericEvent
@@ -80,6 +82,7 @@ func NewObjectMetaCollector(cl client.Client, queue broker.Queue, cache *events.
 		podMatchingFields: func(meta *metav1.ObjectMeta) client.ListOption {
 			return &client.ListOptions{}
 		},
+		listPods: podsFromClient(cl),
 	}
 	for _, o := range opt {
 		o(&opts)
@@ -96,6 +99,7 @@ func NewObjectMetaCollector(cl client.Client, queue broker.Queue, cache *events.
 		subscriberChan:    opts.subscriberChan,
 		resource:          res,
 		podMatchingFields: opts.podMatchingFields,
+		listPods:          opts.listPods,
 		dispatcherChan:    dc,
 		subscribers:       subscriber.NewSubscribers(),
 	}
@@ -262,7 +266,6 @@ func (r *ObjectMetaCollector) objFieldsHandler(logger logr.Logger, res *events.R
 // The subscribers are computed based on the nodes where a pod related to the current resource is running,
 // and subscribers that want to receive events for those nodes.
 func (r *ObjectMetaCollector) getSubscribers(ctx context.Context, logger logr.Logger, meta *metav1.ObjectMeta) (fields.Subscribers, error) {
-	pods := corev1.PodList{}
 	var namespace string
 	// Special care for namespace resources.
 	if r.resource.Kind == resource.Namespace {
@@ -271,27 +274,23 @@ func (r *ObjectMetaCollector) getSubscribers(ctx context.Context, logger logr.Lo
 		namespace = meta.Namespace
 	}
 	// List all the pods related to the current resource.
-	err := r.List(ctx, &pods, client.InNamespace(namespace), r.podMatchingFields(meta))
+	pods, err := r.listPods(ctx, client.InNamespace(namespace), r.podMatchingFields(meta))
 	if err != nil {
 		logger.Error(err, "unable to list pods related to resource", "in namespace", meta.Namespace)
 		return nil, err
 	}
 
-	// If no pods found for the resource just return.
-	if len(pods.Items) == 0 {
-		return nil, nil
-	}
-
 	subs := make(fields.Subscribers)
-	for i := range pods.Items {
-		if pods.Items[i].Spec.NodeName != "" {
-			// Check if a subscriber exists for the node.
-			if ok := r.subscribers.HasNode(pods.Items[i].Spec.NodeName); ok {
-				s := r.subscribers.GetSubscribersPerNode(pods.Items[i].Spec.NodeName)
-				for s1 := range s {
-					subs.Add(s1)
-				}
-			}
+	// Look up each node once, and skip the pods without a node.
+	seen := map[string]struct{}{"": {}}
+	for _, pod := range pods {
+		node := pod.Spec.NodeName
+		if _, ok := seen[node]; ok {
+			continue
+		}
+		seen[node] = struct{}{}
+		for sub := range r.subscribers.GetSubscribersPerNode(node) {
+			subs.Add(sub)
 		}
 	}
 

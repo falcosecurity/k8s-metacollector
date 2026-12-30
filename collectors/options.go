@@ -17,6 +17,7 @@ package collectors
 
 import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"sigs.k8s.io/controller-runtime/pkg/cache"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/event"
 
@@ -28,6 +29,7 @@ type collectorOptions struct {
 	subscriberChan    subscriber.SubsChan
 	podMatchingFields func(metadata *metav1.ObjectMeta) client.ListOption
 	ownerSources      map[string]chan<- event.GenericEvent
+	listPods          podLister
 }
 
 // CollectorOption function used to set options when creating a new meta collector.
@@ -58,5 +60,13 @@ func WithPodMatchingFields(podMatchingFields func(metadata *metav1.ObjectMeta) c
 func WithOwnerSources(sources map[string]chan<- event.GenericEvent) CollectorOption {
 	return func(opt *collectorOptions) {
 		opt.ownerSources = sources
+	}
+}
+
+// WithPodCache makes the collector read the pods straight from the cache, without copying them.
+// By default they are listed using the client.
+func WithPodCache(c cache.Cache) CollectorOption {
+	return func(opt *collectorOptions) {
+		opt.listPods = podsFromCache(c)
 	}
 }

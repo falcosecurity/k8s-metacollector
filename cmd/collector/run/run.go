@@ -230,6 +230,7 @@ func (opts *options) Run(ctx context.Context) {
 	dplChanTrig := make(subscriber.SubsChan)
 	dplCollector := collectors.NewObjectMetaCollector(mgr.GetClient(), queue, events.NewCache(),
 		collectors.NewPartialObjectMetadata(resource.Deployment, nil), "deployment-collector",
+		collectors.WithPodCache(mgr.GetCache()),
 		collectors.WithSubscribersChan(dplChanTrig),
 		collectors.WithExternalSource(dpl),
 		collectors.WithPodMatchingFields(func(meta *metav1.ObjectMeta) client.ListOption {
@@ -246,6 +247,7 @@ func (opts *options) Run(ctx context.Context) {
 	rsChanTrig := make(subscriber.SubsChan)
 	rsCollector := collectors.NewObjectMetaCollector(mgr.GetClient(), queue, events.NewCache(),
 		collectors.NewPartialObjectMetadata(resource.ReplicaSet, nil), "replicaset-collector",
+		collectors.WithPodCache(mgr.GetCache()),
 		collectors.WithSubscribersChan(rsChanTrig),
 		collectors.WithExternalSource(rs),
 		collectors.WithPodMatchingFields(func(meta *metav1.ObjectMeta) client.ListOption {
@@ -262,6 +264,7 @@ func (opts *options) Run(ctx context.Context) {
 	nsChanTrig := make(subscriber.SubsChan)
 	nsCollector := collectors.NewObjectMetaCollector(mgr.GetClient(), queue, events.NewCache(),
 		collectors.NewPartialObjectMetadata(resource.Namespace, nil), "namespace-collector",
+		collectors.WithPodCache(mgr.GetCache()),
 		collectors.WithSubscribersChan(nsChanTrig),
 		collectors.WithExternalSource(ns))
 
@@ -273,6 +276,7 @@ func (opts *options) Run(ctx context.Context) {
 	dsChanTrig := make(subscriber.SubsChan)
 	dsCollector := collectors.NewObjectMetaCollector(mgr.GetClient(), queue, events.NewCache(),
 		collectors.NewPartialObjectMetadata(resource.Daemonset, nil), "daemonset-collector",
+		collectors.WithPodCache(mgr.GetCache()),
 		collectors.WithSubscribersChan(dsChanTrig),
 		collectors.WithExternalSource(ds),
 		collectors.WithPodMatchingFields(func(meta *metav1.ObjectMeta) client.ListOption {
@@ -289,6 +293,7 @@ func (opts *options) Run(ctx context.Context) {
 	rcChanTrig := make(subscriber.SubsChan)
 	rcCollector := collectors.NewObjectMetaCollector(mgr.GetClient(), queue, events.NewCache(),
 		collectors.NewPartialObjectMetadata(resource.ReplicationController, nil), "replicationcontroller-collector",
+		collectors.WithPodCache(mgr.GetCache()),
 		collectors.WithSubscribersChan(rcChanTrig),
 		collectors.WithExternalSource(rc),
 		collectors.WithPodMatchingFields(func(meta *metav1.ObjectMeta) client.ListOption {
