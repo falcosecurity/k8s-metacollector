@@ -23,8 +23,9 @@ import (
 )
 
 const (
-	serverSubsystem = "server"
-	subscribersKey  = "subscribers"
+	serverSubsystem              = "server"
+	subscribersKey               = "subscribers"
+	slowSubscriberDisconnectsKey = "slow_subscriber_disconnects"
 )
 
 var (
@@ -34,8 +35,16 @@ var (
 		Name:      subscribersKey,
 		Help:      "Number of subscribers.",
 	})
+
+	slowSubscriberDisconnects = prometheus.NewCounter(prometheus.CounterOpts{
+		Namespace: consts.MetricsNamespace,
+		Subsystem: serverSubsystem,
+		Name:      slowSubscriberDisconnectsKey,
+		Help:      "Total number of subscribers disconnected because they did not keep up with their events.",
+	})
 )
 
 func init() {
 	ctrlmetrics.Registry.MustRegister(subscribers)
+	ctrlmetrics.Registry.MustRegister(slowSubscriberDisconnects)
 }

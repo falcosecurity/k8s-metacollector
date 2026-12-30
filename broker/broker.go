@@ -115,21 +115,19 @@ func (br *Broker) Start(ctx context.Context) error {
 
 			br.logger.V(7).Info("received event", "event:", evt.String())
 
+			sent := func() { br.eventMetricsHandler(evt) }
 			for sub := range evt.Subscribers() {
-				// Get the grpc stream for the subscriber.
+				// Get the connection of the subscriber.
 				c, ok := br.subscribers.Load(sub)
 				if !ok {
 					continue
 				}
-				con, ok := c.(metadata.Connection)
+				con, ok := c.(*metadata.Connection)
 				if !ok {
 					br.logger.Error(fmt.Errorf("failed to cast subscriber connection: got %T", c), "failed to cast subscriber connection", "subscriber", sub)
 					continue
 				}
-				if err := con.Stream.Send(evt.GRPCMessage()); err != nil {
-					con.Close(err)
-				}
-				br.eventMetricsHandler(evt)
+				con.Enqueue(evt.GRPCMessage(), sent)
 			}
 		}
 	}()
